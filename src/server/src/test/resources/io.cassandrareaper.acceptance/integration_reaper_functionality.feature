@@ -99,6 +99,18 @@ Feature: Using Reaper
     Then reaper has no longer the last added cluster in storage
   ${cucumber.upgrade-versions}
 
+  Scenario Outline: Registering a cluster with a cluster alias
+    Given that reaper <version> is running
+    And reaper has no cluster in storage
+    When an add-cluster request is made to reaper with authentication and cluster alias "test-alias"
+    Then reaper has a cluster called "test-alias" in storage
+    And reaper has no cluster called "test" in storage
+    When an add-cluster request is made again to reaper with authentication and cluster alias "test-alias"
+    Then reaper has the last added cluster in storage
+    When the last added cluster is deleted
+    Then reaper has no longer the last added cluster in storage
+  ${cucumber.upgrade-versions}
+
   @sidecar
   @sidecar4
   Scenario Outline: Force deleting a cluster

@@ -243,11 +243,18 @@ public final class ClusterResource {
   public Response addOrUpdateCluster(
       @Context UriInfo uriInfo,
       @QueryParam("seedHost") Optional<String> seedHost,
-      @QueryParam("jmxPort") Optional<Integer> jmxPort) {
+      @QueryParam("jmxPort") Optional<Integer> jmxPort,
+      @QueryParam("clusterAlias") Optional<String> clusterAlias) {
 
     LOG.info("POST addOrUpdateCluster called with seedHost: {}", seedHost.orElse(null));
     return addOrUpdateCluster(
-        uriInfo, Optional.empty(), seedHost, jmxPort, Optional.empty(), Optional.empty());
+        uriInfo,
+        Optional.empty(),
+        seedHost,
+        jmxPort,
+        Optional.empty(),
+        Optional.empty(),
+        clusterAlias);
   }
 
   @POST
@@ -258,11 +265,12 @@ public final class ClusterResource {
       @FormParam("seedHost") Optional<String> seedHost,
       @FormParam("jmxPort") Optional<Integer> jmxPort,
       @FormParam("jmxUsername") Optional<String> jmxUsername,
-      @FormParam("jmxPassword") Optional<String> jmxPassword) {
+      @FormParam("jmxPassword") Optional<String> jmxPassword,
+      @FormParam("clusterAlias") Optional<String> clusterAlias) {
 
     LOG.info("POST addOrUpdateCluster called with seedHost: {}", seedHost.orElse(null));
     return addOrUpdateCluster(
-        uriInfo, Optional.empty(), seedHost, jmxPort, jmxUsername, jmxPassword);
+        uriInfo, Optional.empty(), seedHost, jmxPort, jmxUsername, jmxPassword, clusterAlias);
   }
 
   @PUT
@@ -280,7 +288,13 @@ public final class ClusterResource {
         seedHost.orElse(null));
 
     return addOrUpdateCluster(
-        uriInfo, Optional.of(clusterName), seedHost, jmxPort, Optional.empty(), Optional.empty());
+        uriInfo,
+        Optional.of(clusterName),
+        seedHost,
+        jmxPort,
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty());
   }
 
   @PUT
@@ -300,7 +314,13 @@ public final class ClusterResource {
         seedHost.orElse(null));
 
     return addOrUpdateCluster(
-        uriInfo, Optional.of(clusterName), seedHost, jmxPort, jmxUsername, jmxPassword);
+        uriInfo,
+        Optional.of(clusterName),
+        seedHost,
+        jmxPort,
+        jmxUsername,
+        jmxPassword,
+        Optional.empty());
   }
 
   private Response addOrUpdateCluster(
@@ -309,7 +329,8 @@ public final class ClusterResource {
       Optional<String> seedHost,
       Optional<Integer> jmxPort,
       Optional<String> jmxUsername,
-      Optional<String> jmxPassword) {
+      Optional<String> jmxPassword,
+      Optional<String> requestedAlias) {
 
     if (!seedHost.isPresent()) {
       LOG.error(
@@ -317,6 +338,38 @@ public final class ClusterResource {
       return Response.status(Response.Status.BAD_REQUEST)
           .entity("query parameter \"seedHost\" required")
           .build();
+    }
+
+    // a blank alias is ignored, like blank JMX credentials
+    Optional<String> clusterAlias = requestedAlias.filter(StringUtils::isNotBlank);
+    if (clusterAlias.isPresent()) {
+      if (context.config.isInSidecarMode()) {
+        return Response.status(Response.Status.BAD_REQUEST)
+            .entity("clusterAlias is not supported in sidecar mode")
+            .build();
+      }
+      if (Cluster.toSymbolicName(clusterAlias.get()).isEmpty()) {
+        return Response.status(Response.Status.BAD_REQUEST)
+            .entity(
+                String.format(
+                    "invalid clusterAlias %s, it must contain at least one letter, digit, '_', '-'"
+                        + " or '.'",
+                    clusterAlias.get()))
+            .build();
+      }
+      // the cluster name given with the seed host is used to look up per cluster credentials and
+      // trust stores, which have to be configured using the name the cluster gets registered with
+      Optional<String> seedHostClusterName = parseClusterNameFromSeedHost(seedHost.get());
+      if (seedHostClusterName.isPresent()
+          && !Cluster.toSymbolicName(seedHostClusterName.get())
+              .equals(Cluster.toSymbolicName(clusterAlias.get()))) {
+        return Response.status(Response.Status.BAD_REQUEST)
+            .entity(
+                String.format(
+                    "clusterAlias %s does not match the cluster name %s given in seedHost %s",
+                    clusterAlias.get(), seedHostClusterName.get(), seedHost.get()))
+            .build();
+      }
     }
 
     JmxCredentials jmxCredentials = null;
@@ -339,7 +392,8 @@ public final class ClusterResource {
     }
 
     final Optional<Cluster> cluster =
-        findClusterWithSeedHost(seedHost.get(), jmxPort, Optional.ofNullable(jmxCredentials));
+        findClusterWithSeedHost(
+            seedHost.get(), jmxPort, Optional.ofNullable(jmxCredentials), clusterAlias);
 
     if (!cluster.isPresent()) {
       return Response.status(Response.Status.BAD_REQUEST)
@@ -358,10 +412,53 @@ public final class ClusterResource {
       return Response.status(Response.Status.BAD_REQUEST).entity(msg).build();
     }
 
+    // the list of clusters can be cached by the storage, so a name chosen by the client is
+    // looked up directly, to never overwrite a cluster that was just registered with that name
     Optional<Cluster> existingCluster =
-        context.storage.getClusterDao().getClusters().stream()
-            .filter(c -> c.getName().equalsIgnoreCase(cluster.get().getName()))
-            .findAny();
+        clusterAlias.isPresent()
+            ? getStoredCluster(cluster.get().getName())
+            : context.storage.getClusterDao().getClusters().stream()
+                .filter(c -> c.getName().equalsIgnoreCase(cluster.get().getName()))
+                .findAny();
+
+    if (clusterAlias.isPresent()) {
+      // the name of the cluster is chosen by the client: make sure that it doesn't already belong
+      // to another cluster, and that the cluster isn't already registered under another name
+      try {
+        Set<String> liveNodes = ImmutableSet.copyOf(clusterFacade.getLiveNodes(cluster.get()));
+        if (existingCluster.isPresent()) {
+          Set<String> previousNodes =
+              ImmutableSet.copyOf(clusterFacade.getLiveNodes(existingCluster.get()));
+          if (Collections.disjoint(previousNodes, liveNodes)) {
+            String msg =
+                String.format(
+                    "cluster alias %s is already used by a different cluster. No nodes overlap"
+                        + " between %s and %s",
+                    cluster.get().getName(),
+                    StringUtils.join(previousNodes, ','),
+                    StringUtils.join(liveNodes, ','));
+            LOG.info(msg);
+            return Response.status(Response.Status.CONFLICT).entity(msg).build();
+          }
+        } else {
+          Optional<Cluster> registeredCluster =
+              context.storage.getClusterDao().getClusters().stream()
+                  .filter(c -> !Collections.disjoint(c.getSeedHosts(), liveNodes))
+                  .findAny();
+          if (registeredCluster.isPresent()) {
+            String msg =
+                String.format(
+                    "seedHost %s belongs to cluster %s, which is already registered",
+                    seedHost.get(), registeredCluster.get().getName());
+            LOG.info(msg);
+            return Response.status(Response.Status.CONFLICT).entity(msg).build();
+          }
+        }
+      } catch (ReaperException ex) {
+        LOG.error("fail:", ex);
+        return Response.serverError().entity(ex.getMessage()).build();
+      }
+    }
 
     URI location =
         uriInfo.getBaseUriBuilder().path("cluster").path(cluster.get().getName()).build();
@@ -409,11 +506,19 @@ public final class ClusterResource {
 
   public Optional<Cluster> findClusterWithSeedHost(
       String seedHost, Optional<Integer> jmxPort, Optional<JmxCredentials> jmxCredentials) {
+    return findClusterWithSeedHost(seedHost, jmxPort, jmxCredentials, Optional.empty());
+  }
+
+  private Optional<Cluster> findClusterWithSeedHost(
+      String seedHost,
+      Optional<Integer> jmxPort,
+      Optional<JmxCredentials> jmxCredentials,
+      Optional<String> clusterAlias) {
     Set<String> seedHosts = parseSeedHosts(seedHost);
     try {
       Cluster.Builder clusterBuilder =
           Cluster.builder()
-              .withName(parseClusterNameFromSeedHost(seedHost).orElse(""))
+              .withName(clusterAlias.orElse(parseClusterNameFromSeedHost(seedHost).orElse("")))
               .withSeedHosts(ImmutableSet.of(seedHost))
               .withJmxPort(jmxPort.orElse(Cluster.DEFAULT_JMX_PORT));
       jmxCredentials.ifPresent(clusterBuilder::withJmxCredentials);
@@ -427,10 +532,16 @@ public final class ClusterResource {
         seedHosts = ImmutableSet.copyOf(liveNodes);
       }
       LOG.debug("Cluster {}", seedHosts);
+      if (clusterAlias.isPresent()) {
+        LOG.info(
+            "Using alias {} for cluster {}",
+            Cluster.toSymbolicName(clusterAlias.get()),
+            clusterName);
+      }
 
       clusterBuilder =
           Cluster.builder()
-              .withName(clusterName)
+              .withName(clusterAlias.orElse(clusterName))
               .withPartitioner(partitioner)
               .withSeedHosts(seedHosts)
               .withJmxPort(jmxPort.orElse(Cluster.DEFAULT_JMX_PORT))
@@ -482,6 +593,15 @@ public final class ClusterResource {
           String.format(
               "failed to update cluster %s from new seed hosts %s", cluster.getName(), seedHosts);
       throw new ReaperException(err, e);
+    }
+  }
+
+  private Optional<Cluster> getStoredCluster(String clusterName) {
+    try {
+      return Optional.ofNullable(context.storage.getClusterDao().getCluster(clusterName));
+    } catch (IllegalArgumentException ignore) {
+      // there is no cluster with that name
+      return Optional.empty();
     }
   }
 

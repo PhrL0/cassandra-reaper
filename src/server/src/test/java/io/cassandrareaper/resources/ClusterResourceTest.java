@@ -18,6 +18,7 @@
 package io.cassandrareaper.resources;
 
 import io.cassandrareaper.AppContext;
+import io.cassandrareaper.ReaperApplicationConfiguration.DatacenterAvailability;
 import io.cassandrareaper.ReaperException;
 import io.cassandrareaper.core.Cluster;
 import io.cassandrareaper.core.Table;
@@ -29,10 +30,12 @@ import io.cassandrareaper.management.jmx.JmxCassandraManagementProxy;
 import io.cassandrareaper.management.jmx.JmxManagementConnectionFactory;
 import io.cassandrareaper.service.TestRepairConfiguration;
 import io.cassandrareaper.storage.MemoryStorageFacade;
+import io.cassandrareaper.storage.cluster.IClusterDao;
 
 import java.net.URI;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -73,6 +76,7 @@ public final class ClusterResourceTest {
   static final String CLUSTER_NAME = "testcluster";
   static final String PARTITIONER = "org.apache.cassandra.dht.RandomPartitioner";
   static final String SEED_HOST = "TestHost";
+  static final String OTHER_SEED_HOST = "OtherTestHost";
   static final URI SAMPLE_URI = URI.create("http://reaper_host/cluster/");
   static final String I_DO_EXIST = "i_do_exist";
   static final String I_DONT_EXIST = "i_dont_exist";
@@ -98,7 +102,8 @@ public final class ClusterResourceTest {
             Optional.of(SEED_HOST),
             Optional.of(Cluster.DEFAULT_JMX_PORT),
             Optional.of(JMX_USERNAME),
-            Optional.of(JMX_PASSWORD));
+            Optional.of(JMX_PASSWORD),
+            Optional.empty());
 
     Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
     assertEquals(1, mocks.context.storage.getClusterDao().getClusters().size());
@@ -149,7 +154,8 @@ public final class ClusterResourceTest {
             Optional.of(SEED_HOST),
             Optional.of(Cluster.DEFAULT_JMX_PORT),
             Optional.of(JMX_USERNAME),
-            Optional.of(JMX_PASSWORD));
+            Optional.of(JMX_PASSWORD),
+            Optional.empty());
 
     Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.NO_CONTENT_204);
     assertTrue(response.getLocation().toString().endsWith("/cluster/" + cluster.getName()));
@@ -239,7 +245,8 @@ public final class ClusterResourceTest {
             Optional.of(SEED_HOST),
             Optional.of(Cluster.DEFAULT_JMX_PORT),
             Optional.of(JMX_USERNAME),
-            Optional.of(JMX_PASSWORD));
+            Optional.of(JMX_PASSWORD),
+            Optional.empty());
 
     assertEquals(Response.Status.BAD_REQUEST.getStatusCode(), response.getStatus());
   }
@@ -569,7 +576,8 @@ public final class ClusterResourceTest {
         Optional.of(SEED_HOST),
         Optional.of(Cluster.DEFAULT_JMX_PORT),
         Optional.of(JMX_USERNAME),
-        Optional.of(JMX_PASSWORD));
+        Optional.of(JMX_PASSWORD),
+        Optional.empty());
 
     doReturn(Arrays.asList(SEED_HOST + 1, SEED_HOST))
         .when(mocks.cassandraManagementProxy)
@@ -581,7 +589,8 @@ public final class ClusterResourceTest {
             Optional.of(SEED_HOST + 1),
             Optional.of(Cluster.DEFAULT_JMX_PORT),
             Optional.of(JMX_USERNAME),
-            Optional.of(JMX_PASSWORD));
+            Optional.of(JMX_PASSWORD),
+            Optional.empty());
 
     assertEquals(HttpStatus.OK_200, response.getStatus());
     assertTrue(response.getLocation().toString().endsWith("/cluster/" + CLUSTER_NAME));
@@ -620,7 +629,8 @@ public final class ClusterResourceTest {
         Optional.of(SEED_HOST),
         Optional.of(Cluster.DEFAULT_JMX_PORT),
         Optional.of(JMX_USERNAME),
-        Optional.of(JMX_PASSWORD));
+        Optional.of(JMX_PASSWORD),
+        Optional.empty());
 
     doReturn(Arrays.asList(SEED_HOST + 1, SEED_HOST))
         .when(mocks.cassandraManagementProxy)
@@ -657,6 +667,421 @@ public final class ClusterResourceTest {
   }
 
   @Test
+  public void testAddClusterWithAlias() throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of(JMX_USERNAME),
+            Optional.of(JMX_PASSWORD),
+            Optional.of("Env 1"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+    assertTrue(response.getLocation().toString().endsWith("/cluster/env1"));
+    assertEquals(1, mocks.context.storage.getClusterDao().getClusters().size());
+
+    Cluster cluster = mocks.context.storage.getClusterDao().getCluster("env1");
+    assertEquals("env1", cluster.getName());
+    assertEquals(ImmutableSet.of(SEED_HOST), cluster.getSeedHosts());
+    assertTrue(cluster.getJmxCredentials().isPresent());
+    assertEquals(JMX_USERNAME, cluster.getJmxCredentials().get().getUsername());
+
+    // per cluster JMX credentials and trust stores are looked up using the alias
+    Mockito.verify(
+            (JmxManagementConnectionFactory) mocks.context.managementConnectionFactory,
+            Mockito.never())
+        .connectAny(
+            Mockito.argThat(
+                nodes -> nodes.stream().anyMatch(node -> !"env1".equals(node.getClusterName()))));
+  }
+
+  @Test
+  public void testAddClustersWithSameNameUsingAliases() throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+    mockOtherClusterWithSameName(mocks);
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+    assertTrue(response.getLocation().toString().endsWith("/cluster/env1"));
+
+    response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(OTHER_SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env2"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+    assertTrue(response.getLocation().toString().endsWith("/cluster/env2"));
+
+    assertEquals(2, mocks.context.storage.getClusterDao().getClusters().size());
+    assertEquals(
+        ImmutableSet.of(SEED_HOST),
+        mocks.context.storage.getClusterDao().getCluster("env1").getSeedHosts());
+    assertEquals(
+        ImmutableSet.of(OTHER_SEED_HOST),
+        mocks.context.storage.getClusterDao().getCluster("env2").getSeedHosts());
+  }
+
+  @Test
+  public void testUpdateClusterWithAlias() throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+
+    response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.NO_CONTENT_204);
+    assertTrue(response.getLocation().toString().endsWith("/cluster/env1"));
+
+    doReturn(Arrays.asList(SEED_HOST + 1, SEED_HOST))
+        .when(mocks.cassandraManagementProxy)
+        .getLiveNodes();
+
+    response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST + 1),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.OK_200);
+    assertTrue(response.getLocation().toString().endsWith("/cluster/env1"));
+
+    assertEquals(1, mocks.context.storage.getClusterDao().getClusters().size());
+    Assertions.assertThat(mocks.context.storage.getClusterDao().getCluster("env1").getSeedHosts())
+        .containsExactlyInAnyOrder(SEED_HOST, SEED_HOST + 1);
+  }
+
+  @Test
+  public void testFailAddingClusterWithAliasOfAnotherCluster() throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+    mockOtherClusterWithSameName(mocks);
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+
+    response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(OTHER_SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CONFLICT_409);
+    Assertions.assertThat((String) response.getEntity())
+        .isEqualTo(
+            "cluster alias env1 is already used by a different cluster. No nodes overlap between "
+                + SEED_HOST
+                + " and "
+                + OTHER_SEED_HOST);
+    assertEquals(1, mocks.context.storage.getClusterDao().getClusters().size());
+    assertEquals(
+        ImmutableSet.of(SEED_HOST),
+        mocks.context.storage.getClusterDao().getCluster("env1").getSeedHosts());
+  }
+
+  @Test
+  public void testFailAddingClusterWithAliasOfAnotherClusterWhenTheClusterListIsCached()
+      throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+    mockOtherClusterWithSameName(mocks);
+
+    // the storage serves a list of clusters that doesn't contain the latest registrations yet
+    IClusterDao clusterDao = Mockito.spy(mocks.context.storage.getClusterDao());
+    doReturn(Collections.emptyList()).when(clusterDao).getClusters();
+    mocks.context.storage = Mockito.spy(mocks.context.storage);
+    doReturn(clusterDao).when(mocks.context.storage).getClusterDao();
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+
+    response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(OTHER_SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CONFLICT_409);
+    assertEquals(ImmutableSet.of(SEED_HOST), clusterDao.getCluster("env1").getSeedHosts());
+  }
+
+  @Test
+  public void testFailAddingClusterWithAliasMatchingTheNameOfAnotherCluster() throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+    mockOtherClusterWithSameName(mocks);
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.empty());
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+
+    // the alias goes through the same normalization as cluster names
+    response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(OTHER_SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("Test Cluster"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CONFLICT_409);
+    Assertions.assertThat((String) response.getEntity())
+        .startsWith("cluster alias " + CLUSTER_NAME + " is already used by a different cluster");
+    assertEquals(1, mocks.context.storage.getClusterDao().getClusters().size());
+    assertEquals(
+        ImmutableSet.of(SEED_HOST),
+        mocks.context.storage.getClusterDao().getCluster(CLUSTER_NAME).getSeedHosts());
+  }
+
+  @Test
+  public void testFailAddingAlreadyRegisteredClusterWithAlias() throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.empty());
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+
+    response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CONFLICT_409);
+    Assertions.assertThat((String) response.getEntity())
+        .isEqualTo(
+            "seedHost "
+                + SEED_HOST
+                + " belongs to cluster "
+                + CLUSTER_NAME
+                + ", which is already registered");
+    assertEquals(1, mocks.context.storage.getClusterDao().getClusters().size());
+    assertNotNull(mocks.context.storage.getClusterDao().getCluster(CLUSTER_NAME));
+  }
+
+  @Test
+  public void testFailAddingClusterWithInvalidAlias() throws Exception {
+    final MockObjects mocks = initMocks();
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("$#!"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.BAD_REQUEST_400);
+    assertEquals(0, mocks.context.storage.getClusterDao().getClusters().size());
+  }
+
+  @Test
+  public void testFailAddingClusterWithAliasNotMatchingTheSeedHostClusterName() throws Exception {
+    final MockObjects mocks = initMocks();
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST + "@" + CLUSTER_NAME),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.BAD_REQUEST_400);
+    assertEquals(0, mocks.context.storage.getClusterDao().getClusters().size());
+  }
+
+  @Test
+  public void testFailAddingClusterWithAliasInSidecarMode() throws Exception {
+    final MockObjects mocks = initMocks();
+    mocks.context.config.setDatacenterAvailability(DatacenterAvailability.SIDECAR);
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of("env1"));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.BAD_REQUEST_400);
+    assertEquals(0, mocks.context.storage.getClusterDao().getClusters().size());
+  }
+
+  @Test
+  public void testAddClusterWithBlankAlias() throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.of(" "));
+
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+    assertTrue(response.getLocation().toString().endsWith("/cluster/" + CLUSTER_NAME));
+    assertNotNull(mocks.context.storage.getClusterDao().getCluster(CLUSTER_NAME));
+  }
+
+  @Test
+  public void testFailAddingAnotherClusterWithTheSameName() throws Exception {
+    final MockObjects mocks = initMocks();
+    when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
+    mockOtherClusterWithSameName(mocks);
+
+    ClusterResource clusterResource =
+        ClusterResource.create(
+            mocks.context,
+            mocks.cryptograph,
+            mocks.context.storage.getEventsDao(),
+            mocks.context.storage.getRepairRunDao());
+
+    Response response =
+        clusterResource.addOrUpdateCluster(
+            mocks.uriInfo,
+            Optional.of(SEED_HOST),
+            Optional.of(Cluster.DEFAULT_JMX_PORT),
+            Optional.empty());
+    Assertions.assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED_201);
+
+    // without an alias, a cluster cannot be registered when its name is already taken
+    Assertions.assertThatThrownBy(
+            () ->
+                clusterResource.addOrUpdateCluster(
+                    mocks.uriInfo,
+                    Optional.of(OTHER_SEED_HOST),
+                    Optional.of(Cluster.DEFAULT_JMX_PORT),
+                    Optional.empty()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageStartingWith(
+            "Trying to update a different cluster using the same name: " + CLUSTER_NAME);
+    assertEquals(1, mocks.context.storage.getClusterDao().getClusters().size());
+    assertEquals(
+        ImmutableSet.of(SEED_HOST),
+        mocks.context.storage.getClusterDao().getCluster(CLUSTER_NAME).getSeedHosts());
+  }
+
+  @Test
   public void addingAClusterAutomaticallySetupSchedulingRepairsWhenEnabled() throws Exception {
     final MockObjects mocks = initMocks();
     when(mocks.cassandraManagementProxy.getLiveNodes()).thenReturn(Arrays.asList(SEED_HOST));
@@ -690,7 +1115,8 @@ public final class ClusterResourceTest {
             Optional.of(SEED_HOST),
             Optional.of(Cluster.DEFAULT_JMX_PORT),
             Optional.of(JMX_USERNAME),
-            Optional.of(JMX_PASSWORD));
+            Optional.of(JMX_PASSWORD),
+            Optional.empty());
 
     assertEquals(HttpStatus.CREATED_201, response.getStatus());
     assertEquals(1, mocks.context.storage.getRepairScheduleDao().getAllRepairSchedules().size());
@@ -738,7 +1164,8 @@ public final class ClusterResourceTest {
             Optional.of(SEED_HOST),
             Optional.of(Cluster.DEFAULT_JMX_PORT),
             Optional.of(JMX_USERNAME),
-            Optional.of(JMX_PASSWORD));
+            Optional.of(JMX_PASSWORD),
+            Optional.empty());
 
     assertEquals(HttpStatus.CREATED_201, response.getStatus());
     assertEquals(1, mocks.context.storage.getRepairScheduleDao().getAllRepairSchedules().size());
@@ -789,6 +1216,22 @@ public final class ClusterResourceTest {
     Optional<String> clusterName = ClusterResource.parseClusterNameFromSeedHost(seedHostStringList);
 
     assertEquals("cluster one", clusterName.get());
+  }
+
+  private static void mockOtherClusterWithSameName(MockObjects mocks) throws ReaperException {
+    JmxCassandraManagementProxy otherClusterProxy = mock(JmxCassandraManagementProxy.class);
+    when(otherClusterProxy.getClusterName()).thenReturn(CLUSTER_NAME);
+    when(otherClusterProxy.getPartitioner()).thenReturn(PARTITIONER);
+    when(otherClusterProxy.getLiveNodes()).thenReturn(Arrays.asList(OTHER_SEED_HOST));
+
+    when(((JmxManagementConnectionFactory) mocks.context.managementConnectionFactory)
+            .connectAny(
+                Mockito.argThat(
+                    nodes ->
+                        null != nodes
+                            && nodes.stream()
+                                .anyMatch(node -> OTHER_SEED_HOST.equals(node.getHostname())))))
+        .thenReturn(otherClusterProxy);
   }
 
   private MockObjects initMocks() throws ReaperException {

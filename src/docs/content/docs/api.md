@@ -50,7 +50,9 @@ Authorization: Bearer [JWT value]
   * Expected query parameters:
       * **seedHost**: Host name or IP address of the added Cassandra clusters seed host.  
       * **jmxPort**: A custom port that reaper will use to JMX into the Cluster. Defaults to 7199. (Optional)  
+      * **clusterAlias**: Name to register the cluster with, instead of the `cluster_name` of the Cassandra cluster. This allows registering several clusters that have the same `cluster_name`, for example one per environment. The alias is normalized like cluster names (lower case, keeping only letters, digits, `_`, `-` and `.`) and is then used to refer to the cluster in all the other endpoints, as well as in the `jmxCredentials` configuration. Not supported in sidecar mode. (Optional)
   * Adds a new cluster to the service, and returns the newly added cluster object, if the operation was successful. If the cluster is already registered, the list of hosts will be updated to match the current topology.
+  * When **clusterAlias** is provided, the request fails with a `409 Conflict` status if the alias is already used by a different cluster, or if the cluster is already registered under another name.
 
 * **POST    /cluster/auth**
   * Expected form parameters:
@@ -58,6 +60,7 @@ Authorization: Bearer [JWT value]
       * **jmxPort**: A custom port that reaper will use to JMX into the Cluster. Defaults to 7199. (Optional)
       * **jmxUsername**: JMX Username specific to the Cluster. Defaults to what is defined in [configuration](http://cassandra-reaper.io/docs/configuration/reaper_specific/). (Optional)
       * **jmxPassword**: JMX Password specific to the Cluster. Defaults to what is defined in [configuration](http://cassandra-reaper.io/docs/configuration/reaper_specific/). (Optional)
+      * **clusterAlias**: Name to register the cluster with, instead of the `cluster_name` of the Cassandra cluster. See `POST /cluster`. (Optional)
   * Adds a new cluster to the service, and returns the newly added cluster object, if the operation was successful. If the cluster is already registered, the list of hosts will be updated to match the current topology.
   
   
