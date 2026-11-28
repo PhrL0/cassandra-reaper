@@ -528,6 +528,70 @@ public final class BasicSteps {
     }
   }
 
+  @When(
+      "^an add-cluster request is made to reaper with authentication and cluster alias \"([^\"]*)\"$")
+  public void an_add_cluster_request_is_made_to_reaper_with_authentication_and_cluster_alias(
+      String clusterAlias) throws Throwable {
+    synchronized (BasicSteps.class) {
+      System.setProperty("REAPER_ENCRYPTION_KEY", "reaper");
+      RUNNERS.parallelStream()
+          .forEach(
+              runner -> {
+                Response response = addClusterWithAlias(runner, clusterAlias);
+                String responseEntity = response.readEntity(String.class);
+
+                Assertions.assertThat(
+                        ImmutableList.of(
+                            Response.Status.CREATED.getStatusCode(),
+                            Response.Status.NO_CONTENT.getStatusCode(),
+                            Response.Status.OK.getStatusCode()))
+                    .withFailMessage(responseEntity)
+                    .contains(response.getStatus());
+
+                Assertions.assertThat(response.getLocation().toString())
+                    .endsWith("/cluster/" + clusterAlias);
+              });
+
+      TestContext.TEST_CLUSTER = clusterAlias;
+    }
+  }
+
+  @When(
+      "^an add-cluster request is made again to reaper with authentication and cluster alias \"([^\"]*)\"$")
+  public void an_add_cluster_request_is_made_again_to_reaper_with_authentication_and_cluster_alias(
+      String clusterAlias) throws Throwable {
+    synchronized (BasicSteps.class) {
+      RUNNERS.parallelStream()
+          .forEach(
+              runner -> {
+                Response response = addClusterWithAlias(runner, clusterAlias);
+                String responseEntity = response.readEntity(String.class);
+
+                // the cluster is already registered with that alias
+                Assertions.assertThat(
+                        ImmutableList.of(
+                            Response.Status.NO_CONTENT.getStatusCode(),
+                            Response.Status.OK.getStatusCode()))
+                    .withFailMessage(responseEntity)
+                    .contains(response.getStatus());
+
+                Assertions.assertThat(response.getLocation().toString())
+                    .endsWith("/cluster/" + clusterAlias);
+              });
+    }
+  }
+
+  private static Response addClusterWithAlias(ReaperTestJettyRunner runner, String clusterAlias) {
+    Map<String, String> params = Maps.newHashMap();
+    // per cluster credentials are looked up using the alias, so they are passed along
+    params.put("seedHost", TestContext.SEED_HOST.split("@")[0]);
+    params.put("jmxPort", "7100");
+    params.put("jmxUsername", "cassandra");
+    params.put("jmxPassword", "cassandrapassword");
+    params.put("clusterAlias", clusterAlias);
+    return runner.callReaper("POSTFORM", "/cluster/auth", Optional.of(params));
+  }
+
   @Then("^reaper has a cluster called \"([^\"]*)\" in storage$")
   public void reaper_has_a_cluster_called_in_storage(String clusterName) throws Throwable {
     synchronized (BasicSteps.class) {

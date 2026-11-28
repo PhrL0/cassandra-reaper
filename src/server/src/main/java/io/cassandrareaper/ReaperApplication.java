@@ -487,7 +487,8 @@ public final class ReaperApplication extends Application<ReaperApplicationConfig
   private boolean selfRegisterClusterForSidecar(ClusterResource addClusterResource, String seedHost)
       throws ReaperException {
     final Optional<Cluster> cluster =
-        addClusterResource.findClusterWithSeedHost(seedHost, Optional.empty(), Optional.empty());
+        addClusterResource.findClusterWithSeedHost(
+            seedHost, Optional.empty(), Optional.empty(), Optional.empty());
     if (!cluster.isPresent()) {
       return false;
     }
