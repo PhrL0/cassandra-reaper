@@ -1,0 +1,150 @@
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Fork only: a tag like 4.2.7-phrl0.1 on the fork branch is built and tested like a PR, then, after a manual
+# approval, the tested image is copied by digest to Docker Hub and a GitHub release records the digests.
+# See .github/fork/README.md.
+name: Fork release
+
+on:
+  push:
+    tags: ['4.2.*-phrl0.*']
+
+permissions: {}
+
+concurrency:
+  group: fork-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify the tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify
+        env:
+          DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
+        run: .github/fork/release-verify.sh "$GITHUB_REF_NAME"
+
+  build:
+    name: Build
+    needs: verify
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/fork-build.yml
+    with:
+      version: ${{ github.ref_name }}
+
+  publish:
+    name: Publish to Docker Hub
+    needs: build
+    runs-on: ubuntu-24.04
+    # the Docker Hub token only exists in this environment, which waits for a reviewer's approval
+    environment:
+      name: dockerhub
+      url: https://hub.docker.com/r/${{ vars.DOCKERHUB_REPOSITORY }}/tags
+    permissions:
+      packages: read
+    env:
+      SOURCE: ${{ needs.build.outputs.image }}@${{ needs.build.outputs.digest }}
+      TARGET: docker.io/${{ vars.DOCKERHUB_REPOSITORY }}:${{ github.ref_name }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Copy the tested image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          echo "$GHCR_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          echo "$DOCKERHUB_TOKEN" | skopeo login --username "$DOCKERHUB_USERNAME" --password-stdin docker.io
+          if skopeo inspect --raw "docker://$TARGET" >/dev/null 2>&1; then
+            echo "::error::$TARGET already exists, and published tags are never overwritten"
+            exit 1
+          fi
+          skopeo copy --all --preserve-digests "docker://$SOURCE" "docker://$TARGET"
+          copied=sha256:$(skopeo inspect --raw "docker://$TARGET" | sha256sum | cut -d' ' -f1)
+          if [ "$copied" != "$DIGEST" ]; then
+            echo "::error::$TARGET has the digest $copied instead of $DIGEST"
+            exit 1
+          fi
+          echo "### Published \`$TARGET\` = \`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+
+  github-release:
+    name: GitHub release
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    # created with GITHUB_TOKEN, so the release event doesn't start the release job of the upstream ci.yaml
+    permissions:
+      contents: write
+      packages: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ${{ needs.build.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      BASE_IMAGE: ${{ needs.build.outputs.base-image }}
+      DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          . .github/fork/lib.sh
+          tag=$GITHUB_REF_NAME
+          base=$(base_tag "refs/tags/$tag")
+          platforms=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" |
+            jq -r '.manifests[] | select(.platform.os != "unknown") | "| \(.platform.os)/\(.platform.architecture) | `\(.digest)` |"')
+          cat > notes.md <<EOT
+          Unofficial build of Cassandra Reaper \`$base\`, with the changes below. It isn't supported by the Reaper maintainers.
+
+          ## Image
+
+          \`\`\`
+          docker.io/$DOCKERHUB_REPOSITORY:$tag
+          docker.io/$DOCKERHUB_REPOSITORY@$DIGEST
+          \`\`\`
+
+          | Platform | Digest |
+          | --- | --- |
+          $platforms
+
+          Built from \`$GITHUB_SHA\` on \`$BASE_IMAGE\`. The same digest is on \`$IMAGE\`.
+
+          ## Changes on top of upstream $base
+
+          $(git log --no-merges --format='- %h %s' "$base..refs/tags/$tag")
+          EOT
+          gh release create "$tag" --verify-tag --title "$tag" --notes-file notes.md
