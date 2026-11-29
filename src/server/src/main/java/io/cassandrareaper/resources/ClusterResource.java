@@ -254,7 +254,7 @@ public final class ClusterResource {
         jmxPort,
         Optional.empty(),
         Optional.empty(),
-        clusterAlias.filter(StringUtils::isNotBlank));
+        clusterAlias);
   }
 
   @POST
@@ -270,13 +270,7 @@ public final class ClusterResource {
 
     LOG.info("POST addOrUpdateCluster called with seedHost: {}", seedHost.orElse(null));
     return addOrUpdateCluster(
-        uriInfo,
-        Optional.empty(),
-        seedHost,
-        jmxPort,
-        jmxUsername,
-        jmxPassword,
-        clusterAlias.filter(StringUtils::isNotBlank));
+        uriInfo, Optional.empty(), seedHost, jmxPort, jmxUsername, jmxPassword, clusterAlias);
   }
 
   @PUT
@@ -336,7 +330,7 @@ public final class ClusterResource {
       Optional<Integer> jmxPort,
       Optional<String> jmxUsername,
       Optional<String> jmxPassword,
-      Optional<String> clusterAlias) {
+      Optional<String> requestedAlias) {
 
     if (!seedHost.isPresent()) {
       LOG.error(
@@ -346,6 +340,8 @@ public final class ClusterResource {
           .build();
     }
 
+    // a blank alias is ignored, like blank JMX credentials
+    Optional<String> clusterAlias = requestedAlias.filter(StringUtils::isNotBlank);
     if (clusterAlias.isPresent()) {
       if (context.config.isInSidecarMode()) {
         return Response.status(Response.Status.BAD_REQUEST)
@@ -416,9 +412,8 @@ public final class ClusterResource {
       return Response.status(Response.Status.BAD_REQUEST).entity(msg).build();
     }
 
-    // the list of clusters can be cached by the storage, so a name chosen by the client is looked
-    // up
-    // directly to never overwrite a cluster that was just registered with the same name
+    // the list of clusters can be cached by the storage, so a name chosen by the client is
+    // looked up directly, to never overwrite a cluster that was just registered with that name
     Optional<Cluster> existingCluster =
         clusterAlias.isPresent()
             ? getStoredCluster(cluster.get().getName())
@@ -510,6 +505,11 @@ public final class ClusterResource {
   }
 
   public Optional<Cluster> findClusterWithSeedHost(
+      String seedHost, Optional<Integer> jmxPort, Optional<JmxCredentials> jmxCredentials) {
+    return findClusterWithSeedHost(seedHost, jmxPort, jmxCredentials, Optional.empty());
+  }
+
+  private Optional<Cluster> findClusterWithSeedHost(
       String seedHost,
       Optional<Integer> jmxPort,
       Optional<JmxCredentials> jmxCredentials,
